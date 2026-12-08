@@ -26,73 +26,72 @@ jobs:
 
       - name: Install ESP32 core and NimBLE
         run: |
-          set -e
+          set -ex
+          arduino-cli version
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          # Install latest 3.3.x if available, fallback to latest
-          arduino-cli core install esp32:esp32 || arduino-cli core install esp32:esp32
+          arduino-cli core search esp32
+          arduino-cli core install esp32:esp32
           arduino-cli core list
           arduino-cli lib install "NimBLE-Arduino@2.5.1"
           arduino-cli lib list
 
-      - name: Show upstream structure
+      - name: Build firmware (verbose)
+        working-directory: upstream/hardware
         run: |
-          ls -la upstream/
-          ls -la upstream/hardware/
-          ls -la upstream/hardware/hid_bridge/ | head -30
+          set -ex
+          chmod +x flash.sh
+          pwd
+          ls -la
+          # Direct arduino-cli call for more control and better error visibility
+          FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB"
+          DEFS="-DHID_DUAL=1 -DHID_TRANSPORT_BLE=1 -include $(pwd)/hid_bridge/nimble_cfg.h"
+          
+          arduino-cli compile -b "$FQBN" \
+            --build-property "compiler.cpp.extra_flags=$DEFS" \
+            --build-property "compiler.c.extra_flags=$DEFS" \
+            --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=tinyusb_init" \
+            --output-dir build \
+            --verbose \
+            hid_bridge 2>&1 | tee ../build.log
 
-      - name: Build firmware
-        working-directory: upstream
+      - name: Collect results
         run: |
-          set -e
-          chmod +x hardware/flash.sh
-          # Run build-only, capture everything
-          hardware/flash.sh --build-only 2>&1 | tee build.log
-          echo "===== build.log end ====="
-
-      - name: Collect all binary files
-        run: |
-          set -e
+          set -ex
           mkdir -p firmware
-          echo "=== Searching for .bin files ==="
-          find upstream -name "*.bin" -type f | tee bin_list.txt
+          echo "===== All .bin under upstream ====="
+          find upstream -name "*.bin" -type f -ls || true
+          echo "===== hardware/build ====="
+          ls -laR upstream/hardware/build || true
           
-          # Copy everything useful
-          find upstream -name "*.bin" -type f -exec cp -v {} firmware/ \;
-          find upstream -name "*.elf" -type f -exec cp -v {} firmware/ \; || true
+          # Copy everything from build dir
+          cp -v upstream/hardware/build/*.bin firmware/ 2>/dev/null || true
+          cp -v upstream/hardware/build/*/*.bin firmware/ 2>/dev/null || true
+          find upstream/hardware/build -name "*.bin" -exec cp -v {} firmware/ \; || true
           
-          echo "=== firmware/ contents ==="
+          # Also copy log
+          cp -v upstream/build.log firmware/ || true
+          
+          echo "===== final firmware/ ====="
           ls -lah firmware/
+          du -sh firmware/
 
-      - name: Try merge factory image
+      - name: Merge factory if possible
         continue-on-error: true
         run: |
           pip install esptool --quiet
           cd firmware
           ls -la
-          
-          # Arduino-ESP32 usually names them like:
-          # hid_bridge.ino.bootloader.bin
-          # hid_bridge.ino.partitions.bin
-          # hid_bridge.ino.bin
           BOOT=$(ls *bootloader*.bin 2>/dev/null | head -1 || true)
           PART=$(ls *partitions*.bin 2>/dev/null | head -1 || true)
-          APP=$(ls *.bin 2>/dev/null | grep -v bootloader | grep -v partitions | head -1 || true)
-          
-          echo "Detected: BOOT=$BOOT  PART=$PART  APP=$APP"
-          
+          APP=$(ls *.bin 2>/dev/null | grep -v bootloader | grep -v partitions | grep -v factory | head -1 || true)
+          echo "BOOT=$BOOT PART=$PART APP=$APP"
           if [ -n "$BOOT" ] && [ -n "$PART" ] && [ -n "$APP" ]; then
-            esptool.py --chip esp32s3 merge_bin \
-              -o manina-esp32s3-factory.bin \
+            esptool.py --chip esp32s3 merge_bin -o manina-esp32s3-factory.bin \
               --flash_mode dio --flash_freq 80m --flash_size 8MB \
-              0x0 "$BOOT" \
-              0x8000 "$PART" \
-              0x10000 "$APP"
-            echo "Factory image created successfully"
+              0x0 "$BOOT" 0x8000 "$PART" 0x10000 "$APP"
             ls -lh manina-esp32s3-factory.bin
-          else
-            echo "Could not detect all three files for merge, skipping"
           fi
 
       - name: Upload artifacts
@@ -101,31 +100,20 @@ jobs:
           name: manina-esp32-firmware
           path: |
             firmware/
+            upstream/hardware/build/
             upstream/build.log
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Create GitHub Release
+      - name: Create Release
         if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Manina ESP32 Firmware #${{ github.run_number }}
           body: |
-            自动编译自官方仓库 [onehumanbeing/esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent)
-
-            ### 安卓手机烧录说明
-            推荐使用 **ESP32_Flasher** 或 **ESPFlash** App + OTG 线。
-
-            | 文件 | 烧录地址 |
-            |------|----------|
-            | *bootloader*.bin | 0x0 |
-            | *partitions*.bin | 0x8000 |
-            | 主程序 .bin | 0x10000 |
-            | manina-esp32s3-factory.bin | 0x0 |
-
-            如果只有 factory 文件，直接烧 0x0 即可。
+            自动编译自官方仓库
+            安卓烧录：factory.bin → 0x0   或  bootloader@0x0 + partitions@0x8000 + app@0x10000
           files: firmware/*
-          draft: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
