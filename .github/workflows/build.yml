@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,92 +24,108 @@ jobs:
       - name: Setup Arduino CLI
         uses: arduino/setup-arduino-cli@v2
 
-      - name: Install ESP32 core and library
+      - name: Install ESP32 core and NimBLE
         run: |
-          arduino-cli config init
+          set -e
+          arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.0
+          # Install latest 3.3.x if available, fallback to latest
+          arduino-cli core install esp32:esp32 || arduino-cli core install esp32:esp32
+          arduino-cli core list
           arduino-cli lib install "NimBLE-Arduino@2.5.1"
+          arduino-cli lib list
 
-      - name: Build firmware (default dual HID)
+      - name: Show upstream structure
+        run: |
+          ls -la upstream/
+          ls -la upstream/hardware/
+          ls -la upstream/hardware/hid_bridge/ | head -30
+
+      - name: Build firmware
         working-directory: upstream
         run: |
+          set -e
           chmod +x hardware/flash.sh
-          hardware/flash.sh --build-only
+          # Run build-only, capture everything
+          hardware/flash.sh --build-only 2>&1 | tee build.log
+          echo "===== build.log end ====="
 
-      - name: List build outputs
+      - name: Collect all binary files
         run: |
-          find upstream/hardware -name "*.bin" -o -name "*.elf" | head -50
-          ls -la upstream/hardware/build/ || true
-          ls -la upstream/hardware/build/*/ || true
-
-      - name: Prepare firmware files
-        id: prepare
-        run: |
+          set -e
           mkdir -p firmware
-          # Find the build directory
-          BUILD_DIR=$(find upstream/hardware -type d -name "build" | head -1)
-          echo "Build dir: $BUILD_DIR"
-          ls -la "$BUILD_DIR" || true
+          echo "=== Searching for .bin files ==="
+          find upstream -name "*.bin" -type f | tee bin_list.txt
           
-          # Copy all bin files
-          find "$BUILD_DIR" -name "*.bin" -exec cp {} firmware/ \;
+          # Copy everything useful
+          find upstream -name "*.bin" -type f -exec cp -v {} firmware/ \;
+          find upstream -name "*.elf" -type f -exec cp -v {} firmware/ \; || true
           
-          # Also try to create a merged factory image if possible
-          if command -v esptool.py &> /dev/null || pip install esptool; then
-            echo "esptool available"
-          fi
-          
-          ls -la firmware/
-          echo "files=$(ls firmware/)" >> $GITHUB_OUTPUT
+          echo "=== firmware/ contents ==="
+          ls -lah firmware/
 
-      - name: Install esptool and merge (if possible)
+      - name: Try merge factory image
+        continue-on-error: true
         run: |
-          pip install esptool
+          pip install esptool --quiet
           cd firmware
           ls -la
-          # Typical Arduino-ESP32 S3 output names vary; try common patterns
+          
+          # Arduino-ESP32 usually names them like:
+          # hid_bridge.ino.bootloader.bin
+          # hid_bridge.ino.partitions.bin
+          # hid_bridge.ino.bin
           BOOT=$(ls *bootloader*.bin 2>/dev/null | head -1 || true)
           PART=$(ls *partitions*.bin 2>/dev/null | head -1 || true)
-          APP=$(ls *hid_bridge*.bin 2>/dev/null | head -1 || ls *.bin 2>/dev/null | grep -v bootloader | grep -v partitions | head -1 || true)
-          echo "BOOT=$BOOT PART=$PART APP=$APP"
+          APP=$(ls *.bin 2>/dev/null | grep -v bootloader | grep -v partitions | head -1 || true)
+          
+          echo "Detected: BOOT=$BOOT  PART=$PART  APP=$APP"
+          
           if [ -n "$BOOT" ] && [ -n "$PART" ] && [ -n "$APP" ]; then
-            esptool.py --chip esp32s3 merge_bin -o manina-esp32s3-factory.bin \
+            esptool.py --chip esp32s3 merge_bin \
+              -o manina-esp32s3-factory.bin \
               --flash_mode dio --flash_freq 80m --flash_size 8MB \
-              0x0 $BOOT \
-              0x8000 $PART \
-              0x10000 $APP || echo "merge failed, will provide separate files"
+              0x0 "$BOOT" \
+              0x8000 "$PART" \
+              0x10000 "$APP"
+            echo "Factory image created successfully"
+            ls -lh manina-esp32s3-factory.bin
+          else
+            echo "Could not detect all three files for merge, skipping"
           fi
-          ls -la
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: manina-esp32-firmware
-          path: firmware/
+          path: |
+            firmware/
+            upstream/build.log
+          if-no-files-found: warn
           retention-days: 30
 
-      - name: Create Release (on manual trigger or tag)
+      - name: Create GitHub Release
         if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.x-${{ github.run_number }}
-          name: Manina ESP32 Firmware Build #${{ github.run_number }}
+          tag_name: build-${{ github.run_number }}
+          name: Manina ESP32 Firmware #${{ github.run_number }}
           body: |
-            自动编译自官方仓库 onehumanbeing/esp32-iphone-agent
-            
-            **安卓手机烧录推荐：**
-            1. 下载 `manina-esp32s3-factory.bin`（如果有）或所有 .bin 文件
-            2. 安装 ESP32_Flasher 或 ESPFlash 应用
-            3. 用 OTG 线连接 XIAO ESP32S3
-            4. 选择芯片 ESP32-S3，烧录地址：
-               - bootloader → 0x0
-               - partitions → 0x8000
-               - app → 0x10000
-               或直接烧录 factory.bin 到 0x0
+            自动编译自官方仓库 [onehumanbeing/esp32-iphone-agent](https://github.com/onehumanbeing/esp32-iphone-agent)
+
+            ### 安卓手机烧录说明
+            推荐使用 **ESP32_Flasher** 或 **ESPFlash** App + OTG 线。
+
+            | 文件 | 烧录地址 |
+            |------|----------|
+            | *bootloader*.bin | 0x0 |
+            | *partitions*.bin | 0x8000 |
+            | 主程序 .bin | 0x10000 |
+            | manina-esp32s3-factory.bin | 0x0 |
+
+            如果只有 factory 文件，直接烧 0x0 即可。
           files: firmware/*
           draft: false
-          generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
