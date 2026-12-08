@@ -24,60 +24,58 @@ jobs:
       - name: Setup Arduino CLI
         uses: arduino/setup-arduino-cli@v2
 
-      - name: Install ESP32 core and NimBLE
+      - name: Install ESP32 core + NimBLE
         run: |
           set -ex
           arduino-cli version
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core search esp32
-          arduino-cli core install esp32:esp32
+          # Install a known working 3.x core
+          arduino-cli core install esp32:esp32@3.1.3 || arduino-cli core install esp32:esp32
           arduino-cli core list
           arduino-cli lib install "NimBLE-Arduino@2.5.1"
           arduino-cli lib list
 
-      - name: Build firmware (verbose)
-        working-directory: upstream/hardware
+      - name: Build with official flash.sh
+        working-directory: upstream
         run: |
           set -ex
-          chmod +x flash.sh
-          pwd
-          ls -la
-          # Direct arduino-cli call for more control and better error visibility
-          FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB"
-          DEFS="-DHID_DUAL=1 -DHID_TRANSPORT_BLE=1 -include $(pwd)/hid_bridge/nimble_cfg.h"
-          
-          arduino-cli compile -b "$FQBN" \
-            --build-property "compiler.cpp.extra_flags=$DEFS" \
-            --build-property "compiler.c.extra_flags=$DEFS" \
-            --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=tinyusb_init" \
-            --output-dir build \
-            --verbose \
-            hid_bridge 2>&1 | tee ../build.log
+          chmod +x hardware/flash.sh
+          # Official recommended way
+          hardware/flash.sh --build-only 2>&1 | tee build.log
+          echo "===== end of flash.sh ====="
 
-      - name: Collect results
+      - name: Collect and verify binaries
         run: |
           set -ex
           mkdir -p firmware
-          echo "===== All .bin under upstream ====="
+          
+          echo "===== Searching all .bin ====="
           find upstream -name "*.bin" -type f -ls || true
-          echo "===== hardware/build ====="
-          ls -laR upstream/hardware/build || true
           
-          # Copy everything from build dir
-          cp -v upstream/hardware/build/*.bin firmware/ 2>/dev/null || true
-          cp -v upstream/hardware/build/*/*.bin firmware/ 2>/dev/null || true
-          find upstream/hardware/build -name "*.bin" -exec cp -v {} firmware/ \; || true
+          # Copy every bin we can find
+          find upstream -name "*.bin" -type f -exec cp -v {} firmware/ \; || true
           
-          # Also copy log
-          cp -v upstream/build.log firmware/ || true
+          echo "===== firmware/ after copy ====="
+          ls -lah firmware/ || true
           
-          echo "===== final firmware/ ====="
-          ls -lah firmware/
-          du -sh firmware/
+          # Check if we actually got real firmware (should be hundreds of KB at least)
+          TOTAL_SIZE=$(du -sb firmware 2>/dev/null | cut -f1 || echo 0)
+          echo "Total firmware folder size: $TOTAL_SIZE bytes"
+          
+          if [ "$TOTAL_SIZE" -lt 100000 ]; then
+            echo "ERROR: No real firmware binary was produced (size too small)"
+            echo "===== build.log content ====="
+            cat upstream/build.log || true
+            echo "===== hardware directory ====="
+            ls -laR upstream/hardware/ || true
+            exit 1
+          fi
+          
+          echo "Real firmware found, size OK"
 
-      - name: Merge factory if possible
+      - name: Merge factory image
         continue-on-error: true
         run: |
           pip install esptool --quiet
@@ -100,9 +98,7 @@ jobs:
           name: manina-esp32-firmware
           path: |
             firmware/
-            upstream/hardware/build/
             upstream/build.log
-          if-no-files-found: warn
           retention-days: 30
 
       - name: Create Release
@@ -112,8 +108,11 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Manina ESP32 Firmware #${{ github.run_number }}
           body: |
-            自动编译自官方仓库
-            安卓烧录：factory.bin → 0x0   或  bootloader@0x0 + partitions@0x8000 + app@0x10000
+            自动编译自官方仓库 onehumanbeing/esp32-iphone-agent
+
+            **安卓烧录：**
+            - manina-esp32s3-factory.bin → 地址 0x0
+            - 或 bootloader@0x0 + partitions@0x8000 + app@0x10000
           files: firmware/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
