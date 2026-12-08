@@ -1,0 +1,112 @@
+name: Build Manina ESP32 Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: onehumanbeing/esp32-iphone-agent
+          path: upstream
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and library
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.0
+          arduino-cli lib install "NimBLE-Arduino@2.5.1"
+
+      - name: Build firmware (default dual HID)
+        working-directory: upstream
+        run: |
+          chmod +x hardware/flash.sh
+          hardware/flash.sh --build-only
+
+      - name: List build outputs
+        run: |
+          find upstream/hardware -name "*.bin" -o -name "*.elf" | head -50
+          ls -la upstream/hardware/build/ || true
+          ls -la upstream/hardware/build/*/ || true
+
+      - name: Prepare firmware files
+        id: prepare
+        run: |
+          mkdir -p firmware
+          # Find the build directory
+          BUILD_DIR=$(find upstream/hardware -type d -name "build" | head -1)
+          echo "Build dir: $BUILD_DIR"
+          ls -la "$BUILD_DIR" || true
+          
+          # Copy all bin files
+          find "$BUILD_DIR" -name "*.bin" -exec cp {} firmware/ \;
+          
+          # Also try to create a merged factory image if possible
+          if command -v esptool.py &> /dev/null || pip install esptool; then
+            echo "esptool available"
+          fi
+          
+          ls -la firmware/
+          echo "files=$(ls firmware/)" >> $GITHUB_OUTPUT
+
+      - name: Install esptool and merge (if possible)
+        run: |
+          pip install esptool
+          cd firmware
+          ls -la
+          # Typical Arduino-ESP32 S3 output names vary; try common patterns
+          BOOT=$(ls *bootloader*.bin 2>/dev/null | head -1 || true)
+          PART=$(ls *partitions*.bin 2>/dev/null | head -1 || true)
+          APP=$(ls *hid_bridge*.bin 2>/dev/null | head -1 || ls *.bin 2>/dev/null | grep -v bootloader | grep -v partitions | head -1 || true)
+          echo "BOOT=$BOOT PART=$PART APP=$APP"
+          if [ -n "$BOOT" ] && [ -n "$PART" ] && [ -n "$APP" ]; then
+            esptool.py --chip esp32s3 merge_bin -o manina-esp32s3-factory.bin \
+              --flash_mode dio --flash_freq 80m --flash_size 8MB \
+              0x0 $BOOT \
+              0x8000 $PART \
+              0x10000 $APP || echo "merge failed, will provide separate files"
+          fi
+          ls -la
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: manina-esp32-firmware
+          path: firmware/
+          retention-days: 30
+
+      - name: Create Release (on manual trigger or tag)
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2.x-${{ github.run_number }}
+          name: Manina ESP32 Firmware Build #${{ github.run_number }}
+          body: |
+            自动编译自官方仓库 onehumanbeing/esp32-iphone-agent
+            
+            **安卓手机烧录推荐：**
+            1. 下载 `manina-esp32s3-factory.bin`（如果有）或所有 .bin 文件
+            2. 安装 ESP32_Flasher 或 ESPFlash 应用
+            3. 用 OTG 线连接 XIAO ESP32S3
+            4. 选择芯片 ESP32-S3，烧录地址：
+               - bootloader → 0x0
+               - partitions → 0x8000
+               - app → 0x10000
+               或直接烧录 factory.bin 到 0x0
+          files: firmware/*
+          draft: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
